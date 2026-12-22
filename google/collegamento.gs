@@ -5,10 +5,13 @@
  *              2) Impostazioni progetto > Proprieta' script > PASSWORD
  *              3) Esegui il deployment > Nuovo > App web, accesso "Chiunque":
  *                 copia l'indirizzo in Proprieta' script > INDIRIZZO
- *              4) esegui "avvia"
+ *              4) esegui "anteprima": fa vedere cosa succede, senza scrivere niente
+ *              5) esegui "avvia"
+ * SE CAMBIA IL PROGRAMMA: Gestisci deployment > matita > Nuova versione.
  * PER FERMARLO: esegui "ferma".
  */
-const CALENDARIO = 'prova';
+const CALENDARI = { nuova_era: 'ZENNARO - NUOVA ERA', altri: 'ALTRI POSATORI' };
+const VERSIONE = 2;
 const OGNI_MINUTI = 5;
 const PARKLY = 'https://mobefattfjxtmqgflzts.supabase.co/rest/v1/rpc/';
 const CHIAVE_PUBBLICA = 'sb_publishable_-MVBpbDy2-W_C4Nhtw1Zvw_lVIW9V9F';
@@ -20,7 +23,8 @@ function avvia() {
   sincronizza();
   // Google avvisa subito; il controllo a tempo resta se un avviso si perde
   ScriptApp.newTrigger('sincronizza').timeBased().everyMinutes(OGNI_MINUTI).create();
-  ScriptApp.newTrigger('sincronizza').forUserCalendar(trovaCalendario()).onEventUpdated().create();
+  Object.values(trovaCalendari()).forEach(id =>
+    ScriptApp.newTrigger('sincronizza').forUserCalendar(id).onEventUpdated().create());
   const p = PropertiesService.getScriptProperties(), indirizzo = (p.getProperty('INDIRIZZO') || '').trim();
   if (!indirizzo) {
     console.log('Collegamento attivo, ma da Parkly a Google serve ancora fino a ' + OGNI_MINUTI + ' minuti: manca INDIRIZZO nelle Proprieta\' script.');
@@ -50,14 +54,15 @@ function sincronizza() {
   const blocco = LockService.getScriptLock();
   if (!blocco.tryLock(60000)) return;
   try {
-    const cal = trovaCalendario();
-    const dati = parkly('google_sync_leggi', {});
-    const oggi = Utilities.formatDate(new Date(), FUSO, 'yyyy-MM-dd');
-    const esito = confronta(dati, leggiEventi(cal, piu(oggi, -30), piu(oggi, 400)), oggi, {
-      crea: ev => Calendar.Events.insert(ev, cal),
-      cambia: (id, ev) => Calendar.Events.patch(ev, cal, id),
-      togli: id => { try { Calendar.Events.remove(cal, id); } catch (e) { if (!sparito(e)) throw e; } },
-      cerca: id => { try { return Calendar.Events.get(cal, id); } catch (e) { if (sparito(e)) return null; throw e; } }
+    const { cal, dati, eventi, oggi } = raccogli();
+    const esito = confronta(dati, eventi, oggi, {
+      crea: (dove, ev) => Calendar.Events.insert(ev, cal[dove]),
+      cambia: (dove, id, ev) => Calendar.Events.patch(ev, cal[dove], id),
+      sposta: (da, id, a) => Calendar.Events.move(cal[da], id, cal[a]),
+      togli: id => Object.values(cal).forEach(c => {
+        try { Calendar.Events.remove(c, id); } catch (e) { if (!sparito(e)) throw e; }
+      }),
+      cerca: id => cerca(cal, id)
     });
     console.log(JSON.stringify(parkly('google_sync_scrivi', { p_dati: esito })));
   } finally {
@@ -65,10 +70,52 @@ function sincronizza() {
   }
 }
 
-function trovaCalendario() {
-  const c = CalendarApp.getOwnedCalendarsByName(CALENDARIO);
-  if (c.length !== 1) throw new Error('Calendari di nome "' + CALENDARIO + '" trovati: ' + c.length + '. Ne serve uno solo.');
-  return c[0].getId();
+/* Fa vedere che cosa succederebbe: non scrive ne' su Google ne' in Parkly */
+function anteprima() {
+  const { cal, dati, eventi, oggi } = raccogli(), su = [], n = dati.persone;
+  const dove = k => CALENDARI[k], titolo = id => (eventi.find(e => e.id === id) || {}).summary;
+  const esito = confronta(dati, eventi, oggi, {
+    crea: (c, ev) => { su.push('NUOVO in ' + dove(c) + ': ' + ev.start.date + ' ' + ev.summary); return { id: 'anteprima' + su.length }; },
+    cambia: (c, id, ev) => { su.push('CAMBIA in ' + dove(c) + ': ' + titolo(id) + ' -> ' + Object.keys(ev).join(', ')); },
+    sposta: (da, id, a) => { su.push('SPOSTA in ' + dove(a) + ': ' + titolo(id)); },
+    togli: id => { su.push('TOGLIE: ' + (titolo(id) || id)); },
+    cerca: id => cerca(cal, id)
+  });
+  console.log('SU GOOGLE: ' + (su.length ? su.length + '\n' + su.join('\n') : 'niente'));
+  console.log('ENTRANO IN PARKLY: ' + esito.nuovi.length + '\n' + esito.nuovi.map(r =>
+    r.inizio + ' ' + r.titolo + ' [' + (nomi(r.squadra, n).join(', ') || (r.google_squadra ? 'non in Parkly: ' + r.google_squadra : 'senza squadra')) + ']').join('\n'));
+  console.log('TOLTI DA PARKLY: ' + esito.eliminate.length);
+  console.log('SENZA CALENDARIO in Utenti: ' + (n.filter(p => !p.calendario).map(p => p.nome).join(', ') || 'nessuno'));
+  console.log('Anteprima finita: non ho scritto niente.');
+}
+
+function raccogli() {
+  const cal = trovaCalendari(), dati = parkly('google_sync_leggi', { p_versione: VERSIONE });
+  const diProva = dati.pose.filter(p => p.google_id && !CALENDARI[p.google_calendario]);
+  if (diProva.length) throw new Error('Ci sono ancora lavori collegati al calendario di prova: ' + diProva.map(p => p.titolo).join(', '));
+  const oggi = Utilities.formatDate(new Date(), FUSO, 'yyyy-MM-dd'), eventi = [];
+  Object.keys(cal).forEach(k => leggiEventi(cal[k], piu(oggi, -30), piu(oggi, 400)).forEach(e => { e.dove = k; eventi.push(e); }));
+  return { cal, dati, eventi, oggi };
+}
+
+function trovaCalendari() {
+  const r = {};
+  Object.keys(CALENDARI).forEach(k => {
+    const c = CalendarApp.getOwnedCalendarsByName(CALENDARI[k]);
+    if (c.length !== 1) throw new Error('Calendari di nome "' + CALENDARI[k] + '" trovati: ' + c.length + '. Ne serve uno solo.');
+    r[k] = c[0].getId();
+  });
+  return r;
+}
+
+function cerca(cal, id) {
+  for (const k of Object.keys(cal)) {
+    try {
+      const e = Calendar.Events.get(cal[k], id);
+      if (e.status !== 'cancelled') { e.dove = k; return e; }
+    } catch (e) { if (!sparito(e)) throw e; }
+  }
+  return null;
 }
 
 function leggiEventi(cal, da, a) {
@@ -103,13 +150,14 @@ const sparito = e => /not found|deleted|404|410/i.test(String(e && e.message || 
 function confronta(dati, eventi, oggi, google) {
   const out = { nuovi: [], modifiche: [], eliminate: [], cancellate: [], esito: 'ok' };
   const limite = piu(oggi, -30), persone = dati.persone;
+  const calendarioDi = squadra => (persone.find(p => p.id === squadra[0]) || {}).calendario;
   const perId = new Map(eventi.map(e => [e.id, e])), visti = new Set();
 
   const collegate = dati.pose.filter(p => p.google_id && fine(p.inizio, p.giorni) >= limite);
   const sparite = collegate.filter(p => {
     if (perId.has(p.google_id)) return false;
     const e = google.cerca(p.google_id);
-    if (e && e.status !== 'cancelled') { perId.set(e.id, e); return false; }
+    if (e) { perId.set(e.id, e); return false; }
     return true;
   });
   if (sparite.length > 5 && sparite.length > collegate.length / 2)
@@ -128,15 +176,16 @@ function confronta(dati, eventi, oggi, google) {
     const P = daParkly(p);
     let ev = p.google_id ? perId.get(p.google_id) : daCollegare.get(p.id);
     if (!ev) {
-      if (p.google_id || fine(p.inizio, p.giorni) < oggi) return;
-      ev = google.crea({
+      const dove = calendarioDi(P.squadra);
+      if (p.google_id || !dove || fine(p.inizio, p.giorni) < oggi) return;
+      ev = google.crea(dove, {
         summary: [P.titolo, nomi(P.squadra, persone).join(' ')].filter(Boolean).join(' | '),
         description: descrizione(html(P.note), p.dettagli),
         start: { date: P.inizio }, end: { date: piu(fine(P.inizio, P.giorni), 1) },
         transparency: 'transparent', extendedProperties: { private: { parkly: p.id } }
       });
       visti.add(ev.id);
-      out.modifiche.push(riga(p, P, ev.id, nomi(P.squadra, persone).join(' ')));
+      out.modifiche.push(riga(p, P, ev.id, nomi(P.squadra, persone).join(' '), dove));
       return;
     }
     visti.add(ev.id);
@@ -147,18 +196,21 @@ function confronta(dati, eventi, oggi, google) {
       F[k] = u(P[k], G[k]) ? P[k] : B && u(P[k], B[k]) ? G[k] : B && u(G[k], B[k]) ? P[k] : googleDopo ? G[k] : P[k];
     });
     const cambi = perGoogle(ev, G, F, p.dettagli, persone);
-    if (cambi) google.cambia(ev.id, cambi);
+    // cambia il capo: l'evento nato in Parkly passa nel calendario giusto; quelli scritti a mano restano dove sono
+    const dove = p.origine === 'parkly' && (!B || B.squadra[0] !== F.squadra[0]) && calendarioDi(F.squadra) || ev.dove;
+    if (dove !== ev.dove) google.sposta(ev.dove, ev.id, dove);
+    if (cambi) google.cambia(dove, ev.id, cambi);
     const testo = cambi && cambi.summary ? pezzi(cambi.summary).squadra : G.testo;
     const uguale = B && Object.keys(P).every(k => forma(k, P[k]) === forma(k, F[k]) && forma(k, B[k]) === forma(k, F[k]));
-    if (!uguale || p.google_id !== ev.id || (p.google_squadra || '') !== testo) out.modifiche.push(riga(p, F, ev.id, testo));
+    if (!uguale || p.google_id !== ev.id || p.google_calendario !== dove || (p.google_squadra || '') !== testo) out.modifiche.push(riga(p, F, ev.id, testo, dove));
   });
 
   eventi.forEach(ev => {
     if (visti.has(ev.id) || ev.status === 'cancelled' || ev.recurringEventId) return;
     if (ev.eventType && ev.eventType !== 'default') return;
     const G = daGoogle(ev, persone);
-    if (!G.titolo) return;
-    out.nuovi.push(riga(null, G, ev.id, G.testo));
+    if (!G.titolo || /^ispezion/i.test(G.titolo)) return; // le ispezioni non sono pose
+    out.nuovi.push(riga(null, G, ev.id, G.testo, ev.dove));
   });
   return out;
 }
@@ -166,10 +218,10 @@ function confronta(dati, eventi, oggi, google) {
 const forma = (k, v) => k === 'squadra' ? (v || []).slice().sort().join() : String(v == null ? '' : v);
 const codice = e => ((e.extendedProperties || {}).private || {}).parkly;
 
-function riga(p, F, googleId, testo) {
+function riga(p, F, googleId, testo, dove) {
   const c = { titolo: F.titolo, inizio: F.inizio, giorni: F.giorni, squadra: F.squadra, note: F.note };
   return Object.assign(p ? { id: p.id, visto: p.aggiornato_il } : {}, c, {
-    note: c.note || null, google_id: googleId, google_squadra: testo || null, google_base: c
+    note: c.note || null, google_id: googleId, google_squadra: testo || null, google_calendario: dove, google_base: c
   });
 }
 
