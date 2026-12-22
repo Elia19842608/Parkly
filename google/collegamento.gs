@@ -3,7 +3,9 @@
  *
  * PRIMA VOLTA: 1) Servizi + > Google Calendar API > Aggiungi
  *              2) Impostazioni progetto > Proprieta' script > PASSWORD
- *              3) esegui "avvia"
+ *              3) Esegui il deployment > Nuovo > App web, accesso "Chiunque":
+ *                 copia l'indirizzo in Proprieta' script > INDIRIZZO
+ *              4) esegui "avvia"
  * PER FERMARLO: esegui "ferma".
  */
 const CALENDARIO = 'prova';
@@ -16,19 +18,37 @@ const SEGNO = '—— Da Parkly: non scrivere qui sotto ——';
 function avvia() {
   ferma();
   sincronizza();
+  // Google avvisa subito; il controllo a tempo resta se un avviso si perde
   ScriptApp.newTrigger('sincronizza').timeBased().everyMinutes(OGNI_MINUTI).create();
-  console.log('Collegamento attivo: si aggiorna ogni ' + OGNI_MINUTI + ' minuti.');
+  ScriptApp.newTrigger('sincronizza').forUserCalendar(trovaCalendario()).onEventUpdated().create();
+  const p = PropertiesService.getScriptProperties(), indirizzo = (p.getProperty('INDIRIZZO') || '').trim();
+  if (!indirizzo) {
+    console.log('Collegamento attivo, ma da Parkly a Google serve ancora fino a ' + OGNI_MINUTI + ' minuti: manca INDIRIZZO nelle Proprieta\' script.');
+    return;
+  }
+  const gettone = Utilities.getUuid().replace(/-/g, '');
+  p.setProperty('GETTONE', gettone);
+  parkly('google_sync_avviso', { p_url: indirizzo + '?k=' + gettone });
+  console.log('Collegamento immediato attivo.');
+}
+
+/* Parkly chiama qui quando si salva un lavoro */
+function doPost(e) {
+  const gettone = PropertiesService.getScriptProperties().getProperty('GETTONE');
+  if (gettone && e && e.parameter && e.parameter.k === gettone) sincronizza();
+  return ContentService.createTextOutput('ok');
 }
 
 function ferma() {
   ScriptApp.getProjectTriggers()
     .filter(t => t.getHandlerFunction() === 'sincronizza')
     .forEach(t => ScriptApp.deleteTrigger(t));
+  parkly('google_sync_avviso', { p_url: null });
 }
 
 function sincronizza() {
   const blocco = LockService.getScriptLock();
-  if (!blocco.tryLock(1000)) return;
+  if (!blocco.tryLock(60000)) return;
   try {
     const cal = trovaCalendario();
     const dati = parkly('google_sync_leggi', {});
@@ -72,8 +92,8 @@ function parkly(nome, corpo) {
     method: 'post', contentType: 'application/json', headers: { apikey: CHIAVE_PUBBLICA },
     payload: JSON.stringify(Object.assign({ p_chiave: password.trim() }, corpo)), muteHttpExceptions: true
   });
-  if (r.getResponseCode() !== 200) throw new Error('Parkly risponde ' + r.getResponseCode() + ': ' + r.getContentText());
-  return JSON.parse(r.getContentText());
+  if (r.getResponseCode() >= 300) throw new Error('Parkly risponde ' + r.getResponseCode() + ': ' + r.getContentText());
+  return JSON.parse(r.getContentText() || 'null');
 }
 
 const sparito = e => /not found|deleted|404|410/i.test(String(e && e.message || e));
