@@ -9,6 +9,9 @@
  *              5) esegui "avvia"
  * SE CAMBIA IL PROGRAMMA: Gestisci deployment > matita > Nuova versione.
  * PER FERMARLO: esegui "ferma".
+ *
+ * In Parkly ci sono solo i lavori messi in calendario da Parkly: quelli scritti
+ * a mano su Google restano su Google e qui non entrano.
  */
 const CALENDARI = { nuova_era: 'ZENNARO - NUOVA ERA', altri: 'ALTRI POSATORI' };
 const VERSIONE = 2;
@@ -82,9 +85,9 @@ function anteprima() {
     cerca: id => cerca(cal, id)
   });
   console.log('SU GOOGLE: ' + (su.length ? su.length + '\n' + su.join('\n') : 'niente'));
-  console.log('ENTRANO IN PARKLY: ' + esito.nuovi.length + '\n' + esito.nuovi.map(r =>
-    r.inizio + ' ' + r.titolo + ' [' + (nomi(r.squadra, n).join(', ') || (r.google_squadra ? 'non in Parkly: ' + r.google_squadra : 'senza squadra')) + ']').join('\n'));
-  console.log('TOLTI DA PARKLY: ' + esito.eliminate.length);
+  const tolti = dati.pose.filter(p => esito.eliminate.includes(p.id));
+  console.log('ESCONO DA PARKLY: ' + tolti.length + tolti.map(p => '\n' + p.inizio + ' ' + p.titolo +
+    (soloGoogle(p) ? ' [su Google resta]' : ' [cancellato su Google]')).join(''));
   console.log('SENZA CALENDARIO in Utenti: ' + (n.filter(p => !p.calendario).map(p => p.nome).join(', ') || 'nessuno'));
   console.log('Anteprima finita: non ho scritto niente.');
 }
@@ -145,6 +148,9 @@ function parkly(nome, corpo) {
 
 const sparito = e => /not found|deleted|404|410/i.test(String(e && e.message || e));
 
+/* scritto a mano su Google e mai collegato a un preventivo */
+const soloGoogle = p => p.origine === 'google' && !p.preventivo_id;
+
 /* ---------- confronto: per ogni campo vince chi e' cambiato dall'ultima volta ---------- */
 
 function confronta(dati, eventi, oggi, google) {
@@ -153,7 +159,10 @@ function confronta(dati, eventi, oggi, google) {
   const calendarioDi = squadra => (persone.find(p => p.id === squadra[0]) || {}).calendario;
   const perId = new Map(eventi.map(e => [e.id, e])), visti = new Set();
 
-  const collegate = dati.pose.filter(p => p.google_id && fine(p.inizio, p.giorni) >= limite);
+  const pose = dati.pose.filter(p => !soloGoogle(p));
+  dati.pose.filter(soloGoogle).forEach(p => out.eliminate.push(p.id));
+
+  const collegate = pose.filter(p => p.google_id && fine(p.inizio, p.giorni) >= limite);
   const sparite = collegate.filter(p => {
     if (perId.has(p.google_id)) return false;
     const e = google.cerca(p.google_id);
@@ -168,11 +177,11 @@ function confronta(dati, eventi, oggi, google) {
 
   const daCollegare = new Map();
   eventi.forEach(e => {
-    const id = codice(e), p = id && dati.pose.find(x => x.id === id && !x.google_id);
+    const id = codice(e), p = id && pose.find(x => x.id === id && !x.google_id);
     if (p && !visti.has(e.id)) daCollegare.set(p.id, e);
   });
 
-  dati.pose.filter(p => !sparite.includes(p)).forEach(p => {
+  pose.filter(p => !sparite.includes(p)).forEach(p => {
     const P = daParkly(p);
     let ev = p.google_id ? perId.get(p.google_id) : daCollegare.get(p.id);
     if (!ev) {
@@ -203,14 +212,6 @@ function confronta(dati, eventi, oggi, google) {
     const testo = cambi && cambi.summary ? pezzi(cambi.summary).squadra : G.testo;
     const uguale = B && Object.keys(P).every(k => forma(k, P[k]) === forma(k, F[k]) && forma(k, B[k]) === forma(k, F[k]));
     if (!uguale || p.google_id !== ev.id || p.google_calendario !== dove || (p.google_squadra || '') !== testo) out.modifiche.push(riga(p, F, ev.id, testo, dove));
-  });
-
-  eventi.forEach(ev => {
-    if (visti.has(ev.id) || ev.status === 'cancelled' || ev.recurringEventId) return;
-    if (ev.eventType && ev.eventType !== 'default') return;
-    const G = daGoogle(ev, persone);
-    if (!G.titolo || /^ispezion/i.test(G.titolo)) return; // le ispezioni non sono pose
-    out.nuovi.push(riga(null, G, ev.id, G.testo, ev.dove));
   });
   return out;
 }
