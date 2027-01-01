@@ -284,7 +284,7 @@ function strumenti(db, io) {
   // si riprova solo se nel frattempo lo stesso numero è stato preso da un altro documento
   const conNumero = async (tab, anno, prefisso, riga) => {
     for (let k = 0; ; k++) {
-      const u = await q(db.from(tab).select("progressivo").eq("anno", anno).order("progressivo", { ascending: false }).limit(1)), n = (u[0]?.progressivo || 0) + 1;
+      const u = await q(db.from(tab).select("progressivo").eq("anno", anno).order("progressivo", { ascending: false }).limit(1)), n = Math.max(0, u[0]?.progressivo || 0) + 1;
       try {
         return await q(db.from(tab).insert({ ...riga, stato: "bozza", anno, progressivo: n, numero: `${prefisso}${anno}/${String(n).padStart(3, "0")}` }).select().single());
       } catch (e) { if (k > 3 || !/duplicate|23505/.test(`${e.code} ${e.message}`)) throw e; }
